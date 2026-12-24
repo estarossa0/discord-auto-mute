@@ -1,0 +1,8 @@
+.DS_Store
+build/
+.build/
+*.app/
+*.log
+rpc-credentials.json
+rpc-tokens.json
+config.json
