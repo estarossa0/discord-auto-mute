@@ -217,13 +217,19 @@ final class DiscordRPCClient {
 
     func start() {
         running = true
-        connectLoop(attempt: 0)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.connectLoop(attempt: 0)
+        }
     }
 
     func stop() {
         running = false
         reconnectWork?.cancel()
         reconnectWork = nil
+        closeSocket()
+    }
+
+    func forceReconnect() {
         closeSocket()
     }
 
@@ -242,6 +248,11 @@ final class DiscordRPCClient {
         for (_, cb) in cbs {
             cb(["evt": "ERROR", "data": ["message": "disconnected"]])
         }
+    }
+
+    private func setRecvTimeout(_ sock: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
 
     private func openIPCSocket() -> (Int32, String)? {
@@ -327,7 +338,13 @@ final class DiscordRPCClient {
         return ok
     }
 
-    private func sendCommand(_ cmd: String, args: [String: Any] = [:], evt: String? = nil, completion: (([String: Any]) -> Void)? = nil) {
+    private func sendCommand(
+        _ cmd: String,
+        args: [String: Any] = [:],
+        evt: String? = nil,
+        timeoutSeconds: Double = 2.0,
+        completion: (([String: Any]) -> Void)? = nil
+    ) {
         let nonce = UUID().uuidString
         var payload: [String: Any] = ["cmd": cmd, "args": args, "nonce": nonce]
         if let evt { payload["evt"] = evt }
@@ -336,18 +353,49 @@ final class DiscordRPCClient {
             ioLock.lock()
             pendingCallbacks[nonce] = completion
             ioLock.unlock()
+
+            // Guarantee every RPC command completes within timeoutSeconds so callers never wedge.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                guard let self else { return }
+                self.ioLock.lock()
+                let timedOut = self.pendingCallbacks.removeValue(forKey: nonce)
+                self.ioLock.unlock()
+                if let cb = timedOut {
+                    logger.warnRateLimited(key: "rpc-timeout-\(cmd)", "Discord RPC \(cmd) timed out after \(timeoutSeconds)s; reconnecting")
+                    cb(["evt": "ERROR", "data": ["message": "timeout"]])
+                    self.closeSocket()
+                }
+            }
         }
         if !sendFrame(op: 1, json: payload), let completion {
             ioLock.lock()
-            pendingCallbacks.removeValue(forKey: nonce)
+            let cb = pendingCallbacks.removeValue(forKey: nonce)
             ioLock.unlock()
-            completion(["evt": "ERROR", "data": ["message": "write failed"]])
+            cb?(["evt": "ERROR", "data": ["message": "write failed"]])
+        }
+    }
+
+    func fetchMuteState(completion: @escaping (Bool?) -> Void) {
+        sendCommand("GET_VOICE_SETTINGS", timeoutSeconds: 2.0) { [weak self] msg in
+            let isErr = (msg["evt"] as? String) == "ERROR"
+            if !isErr, let data = msg["data"] as? [String: Any], let m = data["mute"] as? Bool {
+                let d = data["deaf"] as? Bool
+                self?.stateQueue.async {
+                    self?.liveMute = m
+                    if let d { self?.liveDeaf = d }
+                    completion(m)
+                }
+            } else {
+                self?.stateQueue.async {
+                    completion(nil)
+                }
+            }
         }
     }
 
     func setMute(_ mute: Bool, completion: ((Bool, Double) -> Void)? = nil) {
         let start = CFAbsoluteTimeGetCurrent()
-        sendCommand("SET_VOICE_SETTINGS", args: ["mute": mute]) { [weak self] msg in
+        sendCommand("SET_VOICE_SETTINGS", args: ["mute": mute], timeoutSeconds: 2.0) { [weak self] msg in
             let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let isErr = (msg["evt"] as? String) == "ERROR"
             if !isErr, let data = msg["data"] as? [String: Any], let m = data["mute"] as? Bool {
@@ -367,7 +415,7 @@ final class DiscordRPCClient {
         let sem = DispatchSemaphore(value: 0)
         var result: (Bool, Double) = (false, 0)
         let start = CFAbsoluteTimeGetCurrent()
-        sendCommand("SET_VOICE_SETTINGS", args: ["mute": mute]) { msg in
+        sendCommand("SET_VOICE_SETTINGS", args: ["mute": mute], timeoutSeconds: timeoutSeconds) { msg in
             let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let isErr = (msg["evt"] as? String) == "ERROR"
             if !isErr, let data = msg["data"] as? [String: Any], let m = data["mute"] as? Bool {
@@ -377,7 +425,7 @@ final class DiscordRPCClient {
             }
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + timeoutSeconds)
+        _ = sem.wait(timeout: .now() + timeoutSeconds + 0.2)
         return result
     }
 
@@ -391,10 +439,6 @@ final class DiscordRPCClient {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    func forceReconnect() {
-        closeSocket()
-    }
-
     private func connectLoop(attempt: Int) {
         guard running else { return }
         guard let creds = loadCredentials(), var tokens = loadTokens() else {
@@ -403,7 +447,6 @@ final class DiscordRPCClient {
             return
         }
 
-        // Proactively refresh if token expires within 1 hour.
         let now = Int(Date().timeIntervalSince1970)
         if tokens.expires_at - now < 3600 {
             if let refreshed = refreshOAuthToken(creds: creds, refreshToken: tokens.refresh_token) {
@@ -418,18 +461,19 @@ final class DiscordRPCClient {
             return
         }
 
+        // Bound handshake read with a 3s timeout, then clear timeout for steady-state reader loop.
+        setRecvTimeout(sock, seconds: 3)
+
         ioLock.lock()
         fd = sock
         ioLock.unlock()
 
-        // Send handshake (op=0)
         guard sendFrame(op: 0, json: ["v": 1, "client_id": creds.client_id]) else {
             closeSocket()
             scheduleReconnect(attempt: attempt)
             return
         }
 
-        // Wait for READY frame
         guard let ready = readOneFrame(sock),
               (ready.json["evt"] as? String) == "READY"
         else {
@@ -439,7 +483,8 @@ final class DiscordRPCClient {
             return
         }
 
-        // Start background reader thread
+        setRecvTimeout(sock, seconds: 0)
+
         let thread = Thread { [weak self] in
             self?.readLoop(sock: sock)
         }
@@ -447,12 +492,11 @@ final class DiscordRPCClient {
         readerThread = thread
         thread.start()
 
-        // Authenticate
         authenticate(creds: creds, tokens: tokens, sockName: name, allowRefresh: true)
     }
 
     private func authenticate(creds: RPCCredentials, tokens: RPCTokens, sockName: String, allowRefresh: Bool) {
-        sendCommand("AUTHENTICATE", args: ["access_token": tokens.access_token]) { [weak self] msg in
+        sendCommand("AUTHENTICATE", args: ["access_token": tokens.access_token], timeoutSeconds: 5.0) { [weak self] msg in
             guard let self else { return }
             if (msg["evt"] as? String) == "ERROR" {
                 if allowRefresh, let refreshed = refreshOAuthToken(creds: creds, refreshToken: tokens.refresh_token) {
@@ -465,8 +509,7 @@ final class DiscordRPCClient {
                 return
             }
 
-            // Authenticated! Fetch initial voice settings and subscribe to live updates.
-            self.sendCommand("GET_VOICE_SETTINGS") { [weak self] vsMsg in
+            self.sendCommand("GET_VOICE_SETTINGS", timeoutSeconds: 3.0) { [weak self] vsMsg in
                 guard let self else { return }
                 let data = vsMsg["data"] as? [String: Any]
                 let mute = data?["mute"] as? Bool
@@ -477,7 +520,7 @@ final class DiscordRPCClient {
                     self.liveDeaf = deaf
                     logger.log("Discord RPC connected (\(sockName)); mute=\(mute.map(String.init) ?? "nil") deaf=\(deaf.map(String.init) ?? "nil")")
                 }
-                self.sendCommand("SUBSCRIBE", evt: "VOICE_SETTINGS_UPDATE")
+                self.sendCommand("SUBSCRIBE", evt: "VOICE_SETTINGS_UPDATE", timeoutSeconds: 3.0)
             }
         }
     }
@@ -542,7 +585,7 @@ final class DiscordRPCClient {
     }
 }
 
-// MARK: - CoreAudio Process Mic Detection
+// MARK: - CoreAudio Process Mic Detection (Cached Metadata)
 
 func processName(for pid: pid_t) -> String {
     var buf = [CChar](repeating: 0, count: 4096)
@@ -550,12 +593,11 @@ func processName(for pid: pid_t) -> String {
     return len > 0 ? String(cString: buf) : ""
 }
 
-struct AudioProcInfo {
+struct CachedProcMeta {
     let objectID: AudioObjectID
     let pid: pid_t
     let bundleID: String
     let name: String
-    let isRunningInput: Bool?
 }
 
 func readProcessObjectIDs() -> [AudioObjectID]? {
@@ -577,7 +619,7 @@ func readProcessObjectIDs() -> [AudioObjectID]? {
     return objs
 }
 
-func readAudioProcInfo(_ obj: AudioObjectID) -> AudioProcInfo? {
+func readProcMeta(_ obj: AudioObjectID) -> CachedProcMeta? {
     var pid: pid_t = 0
     var pidSize = UInt32(MemoryLayout<pid_t>.size)
     var aPid = AudioObjectPropertyAddress(
@@ -589,16 +631,6 @@ func readAudioProcInfo(_ obj: AudioObjectID) -> AudioProcInfo? {
         return nil
     }
 
-    var runIn: UInt32 = 0
-    var runSize = UInt32(MemoryLayout<UInt32>.size)
-    var aIn = AudioObjectPropertyAddress(
-        mSelector: kAudioProcessPropertyIsRunningInput,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    let inErr = AudioObjectGetPropertyData(obj, &aIn, 0, nil, &runSize, &runIn)
-    let isRunningInput: Bool? = (inErr == noErr) ? (runIn != 0) : nil
-
     var bid: Unmanaged<CFString>? = nil
     var bidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     var aBid = AudioObjectPropertyAddress(
@@ -609,13 +641,19 @@ func readAudioProcInfo(_ obj: AudioObjectID) -> AudioProcInfo? {
     _ = AudioObjectGetPropertyData(obj, &aBid, 0, nil, &bidSize, &bid)
     let bundle = (bid?.takeRetainedValue() as String?) ?? ""
 
-    return AudioProcInfo(
-        objectID: obj,
-        pid: pid,
-        bundleID: bundle,
-        name: processName(for: pid),
-        isRunningInput: isRunningInput
+    return CachedProcMeta(objectID: obj, pid: pid, bundleID: bundle, name: processName(for: pid))
+}
+
+func readIsRunningInput(_ obj: AudioObjectID) -> Bool? {
+    var runIn: UInt32 = 0
+    var runSize = UInt32(MemoryLayout<UInt32>.size)
+    var aIn = AudioObjectPropertyAddress(
+        mSelector: kAudioProcessPropertyIsRunningInput,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
     )
+    let err = AudioObjectGetPropertyData(obj, &aIn, 0, nil, &runSize, &runIn)
+    return (err == noErr) ? (runIn != 0) : nil
 }
 
 // MARK: - Daemon Controller
@@ -627,6 +665,7 @@ final class AutoMuteController {
     private var config: Config
     private var lastConfigMtime: Date?
     private var listeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var metaCache: [AudioObjectID: CachedProcMeta] = [:]
     private var listListener: AudioObjectPropertyListenerBlock?
     private var wakeObserver: NSObjectProtocol?
 
@@ -634,6 +673,8 @@ final class AutoMuteController {
     private var rpcInFlight = false
     private var pendingRelease: DispatchWorkItem?
     private var activeCallTimer: DispatchSourceTimer?
+    private var healthTimer: DispatchSourceTimer?
+    private var lastWallClock = Date()
     private var lastActiveSummary = ""
 
     init(watchOnly: Bool) {
@@ -660,7 +701,6 @@ final class AutoMuteController {
         if !watchOnly {
             rpc.onVoiceSettingsUpdate = { [weak self] mute, _ in
                 guard let self else { return }
-                // If user manually unmuted in Discord while we owned mute, drop ownership so we stay in sync.
                 if self.ownedMute && !self.rpcInFlight && !mute {
                     self.ownedMute = false
                     self.pendingRelease?.cancel()
@@ -681,18 +721,7 @@ final class AutoMuteController {
             logger.log("Watch mode: logging CoreAudio mic input transitions (no RPC actions)")
         }
 
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.queue.async {
-                self?.syncListenersAndEvaluate()
-            }
-        }
-        listListener = block
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block)
+        registerProcessListListener()
 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -700,13 +729,59 @@ final class AutoMuteController {
             queue: nil
         ) { [weak self] _ in
             self?.queue.async {
-                logger.log("System woke from sleep; resyncing CoreAudio listeners")
-                self?.syncListenersAndEvaluate()
+                self?.handleWake(source: "NSWorkspace.didWake")
             }
         }
 
+        // Low-frequency (15s) health + sleep/wake clock-jump watchdog.
+        let ht = DispatchSource.makeTimerSource(queue: queue)
+        ht.schedule(deadline: .now() + 15.0, repeating: 15.0)
+        ht.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let elapsed = now.timeIntervalSince(self.lastWallClock)
+            self.lastWallClock = now
+            if elapsed > 30.0 {
+                self.handleWake(source: String(format: "clock-jump %.0fs", elapsed))
+            } else {
+                // Keep CoreAudio process cache fresh even if a process-list callback was missed.
+                self.syncListenersAndEvaluate()
+            }
+        }
+        ht.resume()
+        healthTimer = ht
+
         queue.async {
             self.syncListenersAndEvaluate()
+        }
+    }
+
+    private func registerProcessListListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if let prev = listListener {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, prev)
+            listListener = nil
+        }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.queue.async {
+                self?.syncListenersAndEvaluate()
+            }
+        }
+        listListener = block
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block)
+    }
+
+    private func handleWake(source: String) {
+        logger.log("System woke (\(source)); resyncing CoreAudio listeners and verifying RPC")
+        metaCache.removeAll()
+        registerProcessListListener()
+        syncListenersAndEvaluate()
+        if !watchOnly && rpc.isAuthenticated {
+            rpc.fetchMuteState { _ in }
         }
     }
 
@@ -716,6 +791,8 @@ final class AutoMuteController {
             wakeObserver = nil
         }
         queue.sync {
+            healthTimer?.cancel()
+            healthTimer = nil
             activeCallTimer?.cancel()
             activeCallTimer = nil
             pendingRelease?.cancel()
@@ -756,6 +833,7 @@ final class AutoMuteController {
         let existingIDs = Set(listeners.keys)
 
         for oldID in existingIDs.subtracting(currentIDs) {
+            metaCache.removeValue(forKey: oldID)
             if let block = listeners.removeValue(forKey: oldID) {
                 var addr = AudioObjectPropertyAddress(
                     mSelector: kAudioProcessPropertyIsRunningInput,
@@ -767,6 +845,9 @@ final class AutoMuteController {
         }
 
         for newID in currentIDs.subtracting(existingIDs) {
+            if let meta = readProcMeta(newID) {
+                metaCache[newID] = meta
+            }
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioProcessPropertyIsRunningInput,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -783,20 +864,20 @@ final class AutoMuteController {
         evaluateState()
     }
 
-    private func matchesDiscord(_ info: AudioProcInfo) -> Bool {
-        config.discordBundlePrefixes.contains { !info.bundleID.isEmpty && info.bundleID.hasPrefix($0) }
+    private func matchesDiscord(_ meta: CachedProcMeta) -> Bool {
+        config.discordBundlePrefixes.contains { !meta.bundleID.isEmpty && meta.bundleID.hasPrefix($0) }
     }
 
-    private func matchesTrigger(_ info: AudioProcInfo) -> Bool {
-        if matchesDiscord(info) { return false }
-        if !info.bundleID.isEmpty,
-           config.triggerBundlePrefixes.contains(where: { info.bundleID.hasPrefix($0) })
+    private func matchesTrigger(_ meta: CachedProcMeta) -> Bool {
+        if matchesDiscord(meta) { return false }
+        if !meta.bundleID.isEmpty,
+           config.triggerBundlePrefixes.contains(where: { meta.bundleID.hasPrefix($0) })
         {
             return true
         }
         if let names = config.triggerProcessNames,
-           !info.name.isEmpty,
-           names.contains(where: { info.name.localizedCaseInsensitiveContains($0) })
+           !meta.name.isEmpty,
+           names.contains(where: { meta.name.localizedCaseInsensitiveContains($0) })
         {
             return true
         }
@@ -806,37 +887,42 @@ final class AutoMuteController {
     private func evaluateState() {
         reloadConfigIfChanged()
 
-        guard let ids = readProcessObjectIDs() else {
-            logger.warnRateLimited(key: "ca-read", "CoreAudio read failed; holding mute state")
-            return
-        }
-        let infos = ids.compactMap(readAudioProcInfo)
-        var reliable = true
-        var activeInputs: [AudioProcInfo] = []
-        for info in infos {
-            if let running = info.isRunningInput {
-                if running { activeInputs.append(info) }
-            } else if matchesDiscord(info) || matchesTrigger(info) {
-                reliable = false
-            }
-        }
-
         if watchOnly {
-            let summary = activeInputs
-                .map { "\($0.bundleID.isEmpty ? $0.name : $0.bundleID)(pid=\($0.pid))" }
-                .sorted()
-                .joined(separator: ", ")
-            if summary != lastActiveSummary {
-                lastActiveSummary = summary
-                logger.log("MIC ACTIVE: \(summary.isEmpty ? "(none)" : summary)")
+            guard let ids = readProcessObjectIDs() else { return }
+            let active = ids.compactMap { id -> String? in
+                guard readIsRunningInput(id) == true else { return nil }
+                let meta = metaCache[id] ?? readProcMeta(id)
+                guard let m = meta else { return nil }
+                metaCache[id] = m
+                return "\(m.bundleID.isEmpty ? m.name : m.bundleID)(pid=\(m.pid))"
+            }.sorted().joined(separator: ", ")
+            if active != lastActiveSummary {
+                lastActiveSummary = active
+                logger.log("MIC ACTIVE: \(active.isEmpty ? "(none)" : active)")
             }
             return
         }
 
-        let discordActive = activeInputs.contains(where: matchesDiscord)
-        let activeTriggers = activeInputs.filter(matchesTrigger)
-        let triggerActive = !activeTriggers.isEmpty
+        // Only query isRunningInput on relevant cached Discord & trigger objects (~10 IPCs instead of ~160).
+        var reliable = true
+        var discordActive = false
+        var activeTriggers: [CachedProcMeta] = []
 
+        for (id, meta) in metaCache {
+            let isDisc = matchesDiscord(meta)
+            let isTrig = !isDisc && matchesTrigger(meta)
+            guard isDisc || isTrig else { continue }
+            guard let running = readIsRunningInput(id) else {
+                reliable = false
+                continue
+            }
+            if running {
+                if isDisc { discordActive = true }
+                if isTrig { activeTriggers.append(meta) }
+            }
+        }
+
+        let triggerActive = !activeTriggers.isEmpty
         setActiveCallTimer(enabled: discordActive || ownedMute)
 
         if !reliable {
@@ -851,27 +937,37 @@ final class AutoMuteController {
             pendingRelease = nil
 
             guard !ownedMute && !rpcInFlight else { return }
-            guard rpc.isAuthenticated, let currentMute = rpc.liveMute else {
+            guard rpc.isAuthenticated else {
                 logger.warnRateLimited(key: "rpc-unready", "trigger active but Discord RPC not authenticated yet")
-                return
-            }
-            if currentMute {
-                // Already manually muted in Discord; leave muted and do NOT take ownership.
                 return
             }
 
             let names = activeTriggers.map { $0.bundleID.isEmpty ? $0.name : $0.bundleID }.joined(separator: ", ")
             rpcInFlight = true
-            rpc.setMute(true) { [weak self] ok, ms in
+
+            // Always verify live Discord mute state right before muting (~3 ms local IPC) so state never drifts across sleep/wake.
+            rpc.fetchMuteState { [weak self] liveMuted in
                 guard let self else { return }
-                self.rpcInFlight = false
-                if ok {
-                    self.ownedMute = true
-                    logger.log(String(format: "MUTE ON (RPC, %.1f ms) <- %@", ms, names))
-                    // Re-evaluate in case trigger ended while RPC call was in flight.
-                    self.evaluateState()
-                } else {
-                    logger.warnRateLimited(key: "rpc-mute-fail", "Discord RPC SET_VOICE_SETTINGS(mute: true) failed")
+                guard let currentlyMuted = liveMuted else {
+                    self.rpcInFlight = false
+                    logger.warnRateLimited(key: "rpc-get-fail", "GET_VOICE_SETTINGS failed before mute")
+                    return
+                }
+                if currentlyMuted {
+                    self.rpcInFlight = false
+                    logger.warnRateLimited(key: "already-muted", cooldown: 10.0, "trigger active (\(names)) but Discord is already muted; skipping")
+                    return
+                }
+                self.rpc.setMute(true) { [weak self] ok, ms in
+                    guard let self else { return }
+                    self.rpcInFlight = false
+                    if ok {
+                        self.ownedMute = true
+                        logger.log(String(format: "MUTE ON (RPC, %.1f ms) <- %@", ms, names))
+                        self.evaluateState()
+                    } else {
+                        logger.warnRateLimited(key: "rpc-mute-fail", "Discord RPC SET_VOICE_SETTINGS(mute: true) failed")
+                    }
                 }
             }
         } else if ownedMute && !rpcInFlight {
@@ -882,14 +978,11 @@ final class AutoMuteController {
                     self.pendingRelease = nil
                     guard self.ownedMute && !self.rpcInFlight else { return }
 
-                    // Re-check CoreAudio fresh before unmuting.
-                    guard let freshIds = readProcessObjectIDs() else { return }
-                    let freshInfos = freshIds.compactMap(readAudioProcInfo)
-                    for info in freshInfos {
-                        if self.matchesTrigger(info) {
-                            if info.isRunningInput == nil || info.isRunningInput == true {
-                                return
-                            }
+                    // Re-check relevant triggers fresh before unmuting.
+                    for (id, meta) in self.metaCache where self.matchesTrigger(meta) {
+                        let running = readIsRunningInput(id)
+                        if running == nil || running == true {
+                            return
                         }
                     }
 
@@ -949,7 +1042,7 @@ if args.contains("--status") || args.contains("--test-mute") {
     rpc.start()
 
     var authed = false
-    for _ in 0..<50 {
+    for _ in 0..<60 {
         var ready = false
         q.sync { ready = rpc.isAuthenticated && rpc.liveMute != nil }
         if ready {
@@ -959,7 +1052,7 @@ if args.contains("--status") || args.contains("--test-mute") {
         Thread.sleep(forTimeInterval: 0.1)
     }
     guard authed else {
-        logger.log("ERROR: Could not authenticate with Discord Local RPC within 5s")
+        logger.log("ERROR: Could not authenticate with Discord Local RPC within 6s")
         rpc.stop()
         exit(1)
     }
@@ -973,16 +1066,16 @@ if args.contains("--status") || args.contains("--test-mute") {
 
     if args.contains("--status") {
         let active = (readProcessObjectIDs() ?? [])
-            .compactMap(readAudioProcInfo)
-            .filter { $0.isRunningInput == true }
-            .map { "\($0.bundleID.isEmpty ? $0.name : $0.bundleID)(pid=\($0.pid))" }
+            .compactMap { id -> String? in
+                guard readIsRunningInput(id) == true, let m = readProcMeta(id) else { return nil }
+                return "\(m.bundleID.isEmpty ? m.name : m.bundleID)(pid=\(m.pid))"
+            }
             .joined(separator: ", ")
         logger.log("STATUS: rpc=connected mute=\(initMute) deaf=\(initDeaf) activeMics=[\(active)]")
         rpc.stop()
         exit(0)
     }
 
-    // --test-mute
     let secs: Double
     if let idx = args.firstIndex(of: "--test-mute"), idx + 1 < args.count, let v = Double(args[idx + 1]) {
         secs = v
@@ -1033,5 +1126,13 @@ sigTerm.setEventHandler {
 }
 sigTerm.resume()
 
-controller.start()
-RunLoop.main.run()
+if watchOnly {
+    controller.start()
+    RunLoop.main.run()
+} else {
+    // Use NSApplication event loop (LSUIElement=true, no Dock icon) so NSWorkspace.didWakeNotification fires reliably.
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    controller.start()
+    app.run()
+}
