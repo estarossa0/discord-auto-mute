@@ -7,6 +7,7 @@ import Foundation
 
 struct Config: Codable {
     var showMenuBarIcon: Bool?
+    var showMenuBarOnlyInCall: Bool?
     var requireDiscordMicActive: Bool
     var releaseDelayMs: Int
     var discordBundlePrefixes: [String]
@@ -14,9 +15,11 @@ struct Config: Codable {
     var triggerProcessNames: [String]?
 
     var menuBarEnabled: Bool { showMenuBarIcon ?? true }
+    var menuBarOnlyInCall: Bool { showMenuBarOnlyInCall ?? true }
 
     static let defaultConfig = Config(
         showMenuBarIcon: true,
+        showMenuBarOnlyInCall: true,
         requireDiscordMicActive: true,
         releaseDelayMs: 250,
         discordBundlePrefixes: ["com.hnc.Discord"],
@@ -210,10 +213,12 @@ final class DiscordRPCClient {
     private(set) var isAuthenticated = false
     private(set) var liveMute: Bool?
     private(set) var liveDeaf: Bool?
+    private(set) var inVoiceChannel = false
     private var pendingCallbacks: [String: ([String: Any]) -> Void] = [:]
 
-    var onConnect: ((_ mute: Bool?, _ deaf: Bool?) -> Void)?
+    var onConnect: ((_ mute: Bool?, _ deaf: Bool?, _ inCall: Bool) -> Void)?
     var onVoiceSettingsUpdate: ((_ mute: Bool, _ deaf: Bool) -> Void)?
+    var onVoiceChannelChange: ((_ inCall: Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
     init(stateQueue: DispatchQueue) {
@@ -456,6 +461,26 @@ final class DiscordRPCClient {
         return result
     }
 
+    func fetchSelectedVoiceChannel(completion: ((Bool) -> Void)? = nil) {
+        sendCommand("GET_SELECTED_VOICE_CHANNEL", timeoutSeconds: 2.0) { [weak self] msg in
+            let isErr = (msg["evt"] as? String) == "ERROR"
+            let inCall: Bool
+            if !isErr,
+               let data = msg["data"] as? [String: Any],
+               let id = data["id"] as? String,
+               !id.isEmpty
+            {
+                inCall = true
+            } else {
+                inCall = false
+            }
+            self?.stateQueue.async {
+                self?.inVoiceChannel = inCall
+                completion?(inCall)
+            }
+        }
+    }
+
     private func scheduleReconnect(attempt: Int) {
         guard running else { return }
         let delay = min(5.0, max(1.0, pow(1.5, Double(min(attempt, 6)))))
@@ -538,17 +563,27 @@ final class DiscordRPCClient {
 
             self.sendCommand("GET_VOICE_SETTINGS", timeoutSeconds: 3.0) { [weak self] vsMsg in
                 guard let self else { return }
-                let data = vsMsg["data"] as? [String: Any]
-                let mute = data?["mute"] as? Bool
-                let deaf = data?["deaf"] as? Bool
-                self.stateQueue.async {
-                    self.isAuthenticated = true
-                    self.liveMute = mute
-                    self.liveDeaf = deaf
-                    logger.log("Discord RPC connected (\(sockName)); mute=\(mute.map(String.init) ?? "nil") deaf=\(deaf.map(String.init) ?? "nil")")
-                    self.onConnect?(mute, deaf)
+                let vsData = vsMsg["data"] as? [String: Any]
+                let mute = vsData?["mute"] as? Bool
+                let deaf = vsData?["deaf"] as? Bool
+
+                self.sendCommand("GET_SELECTED_VOICE_CHANNEL", timeoutSeconds: 3.0) { [weak self] vcMsg in
+                    guard let self else { return }
+                    let vcData = vcMsg["data"] as? [String: Any]
+                    let channelId = vcData?["id"] as? String
+                    let inCall = (channelId != nil && !(channelId?.isEmpty ?? true))
+
+                    self.stateQueue.async {
+                        self.isAuthenticated = true
+                        self.liveMute = mute
+                        self.liveDeaf = deaf
+                        self.inVoiceChannel = inCall
+                        logger.log("Discord RPC connected (\(sockName)); inCall=\(inCall) mute=\(mute.map(String.init) ?? "nil") deaf=\(deaf.map(String.init) ?? "nil")")
+                        self.onConnect?(mute, deaf, inCall)
+                    }
+                    self.sendCommand("SUBSCRIBE", evt: "VOICE_SETTINGS_UPDATE", timeoutSeconds: 3.0)
+                    self.sendCommand("SUBSCRIBE", evt: "VOICE_CHANNEL_SELECT", timeoutSeconds: 3.0)
                 }
-                self.sendCommand("SUBSCRIBE", evt: "VOICE_SETTINGS_UPDATE", timeoutSeconds: 3.0)
             }
         }
     }
@@ -582,15 +617,26 @@ final class DiscordRPCClient {
                 }
             }
             if (frame.json["cmd"] as? String) == "DISPATCH",
-               (frame.json["evt"] as? String) == "VOICE_SETTINGS_UPDATE",
-               let data = frame.json["data"] as? [String: Any],
-               let mute = data["mute"] as? Bool
+               let evt = frame.json["evt"] as? String
             {
-                let deaf = (data["deaf"] as? Bool) ?? false
-                stateQueue.async { [weak self] in
-                    self?.liveMute = mute
-                    self?.liveDeaf = deaf
-                    self?.onVoiceSettingsUpdate?(mute, deaf)
+                if evt == "VOICE_SETTINGS_UPDATE",
+                   let data = frame.json["data"] as? [String: Any],
+                   let mute = data["mute"] as? Bool
+                {
+                    let deaf = (data["deaf"] as? Bool) ?? false
+                    stateQueue.async { [weak self] in
+                        self?.liveMute = mute
+                        self?.liveDeaf = deaf
+                        self?.onVoiceSettingsUpdate?(mute, deaf)
+                    }
+                } else if evt == "VOICE_CHANNEL_SELECT" {
+                    let data = frame.json["data"] as? [String: Any]
+                    let channelId = data?["channel_id"] as? String
+                    let inCall = (channelId != nil && !(channelId?.isEmpty ?? true))
+                    stateQueue.async { [weak self] in
+                        self?.inVoiceChannel = inCall
+                        self?.onVoiceChannelChange?(inCall)
+                    }
                 }
             }
         }
@@ -602,6 +648,7 @@ final class DiscordRPCClient {
             self.isAuthenticated = false
             self.liveMute = nil
             self.liveDeaf = nil
+            self.inVoiceChannel = false
             if wasAuth {
                 logger.log("Discord RPC disconnected; will auto-reconnect")
             }
@@ -899,10 +946,12 @@ final class AutoMuteController {
 
     private func publishMenuBarState() {
         guard let menuBar else { return }
+        let inCall = rpc.inVoiceChannel
+        let shouldShow = config.menuBarEnabled && (!config.menuBarOnlyInCall || (rpc.isAuthenticated && inCall))
         let snap = MenuBarSnapshot(
-            visible: config.menuBarEnabled,
+            visible: shouldShow,
             connected: rpc.isAuthenticated,
-            inVoice: lastDiscordActive,
+            inVoice: inCall || lastDiscordActive,
             muted: (rpc.liveMute ?? false) || (rpc.liveDeaf ?? false),
             deafened: rpc.liveDeaf ?? false,
             autoMuted: ownedMute,
@@ -970,7 +1019,11 @@ final class AutoMuteController {
 
     func start() {
         if !watchOnly {
-            rpc.onConnect = { [weak self] _, _ in
+            rpc.onConnect = { [weak self] _, _, _ in
+                self?.publishMenuBarState()
+            }
+            rpc.onVoiceChannelChange = { [weak self] inCall in
+                logger.log(inCall ? "Discord voice call joined (showing menu bar icon)" : "Discord voice call left (hiding menu bar icon)")
                 self?.publishMenuBarState()
             }
             rpc.onVoiceSettingsUpdate = { [weak self] mute, _ in
@@ -1058,7 +1111,12 @@ final class AutoMuteController {
         registerProcessListListener()
         syncListenersAndEvaluate()
         if !watchOnly && rpc.isAuthenticated {
-            rpc.fetchMuteState { _ in }
+            rpc.fetchMuteState { [weak self] _ in
+                self?.publishMenuBarState()
+            }
+            rpc.fetchSelectedVoiceChannel { [weak self] _ in
+                self?.publishMenuBarState()
+            }
         }
     }
 
@@ -1344,9 +1402,11 @@ if args.contains("--status") || args.contains("--test-mute") {
 
     var initMute = false
     var initDeaf = false
+    var initInCall = false
     q.sync {
         initMute = rpc.liveMute ?? false
         initDeaf = rpc.liveDeaf ?? false
+        initInCall = rpc.inVoiceChannel
     }
 
     if args.contains("--status") {
@@ -1356,7 +1416,7 @@ if args.contains("--status") || args.contains("--test-mute") {
                 return "\(m.bundleID.isEmpty ? m.name : m.bundleID)(pid=\(m.pid))"
             }
             .joined(separator: ", ")
-        logger.log("STATUS: rpc=connected mute=\(initMute) deaf=\(initDeaf) activeMics=[\(active)]")
+        logger.log("STATUS: rpc=connected inCall=\(initInCall) mute=\(initMute) deaf=\(initDeaf) activeMics=[\(active)]")
         rpc.stop()
         exit(0)
     }

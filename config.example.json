@@ -1,6 +1,7 @@
 {
   "$schema": "./config.schema.json",
   "showMenuBarIcon": true,
+  "showMenuBarOnlyInCall": true,
   "requireDiscordMicActive": true,
   "releaseDelayMs": 250,
   "discordBundlePrefixes": [

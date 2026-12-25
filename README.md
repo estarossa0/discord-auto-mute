@@ -25,7 +25,7 @@ Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, 
 - **Red slashed speaker:** Deafened
 - **Dimmed icon:** Discord RPC disconnected
 
-Set `"showMenuBarIcon": false` in `~/.config/discord-auto-mute/config.json` to run completely hidden.
+Set `"showMenuBarOnlyInCall": false` in `~/.config/discord-auto-mute/config.json` to keep the icon visible even when not in a call, or `"showMenuBarIcon": false` to hide it completely.
 
 ## Requirements
 
@@ -111,6 +111,7 @@ Add the bundle ID prefix (e.g. `"com.example.dictation"`) to `triggerBundlePrefi
 | Field | Default | Description |
 |---|---|---|
 | `showMenuBarIcon` | `true` | Show live Discord mute/deafen icon and quick-toggle menu in the macOS menu bar. |
+| `showMenuBarOnlyInCall` | `true` | Only display the menu bar icon while you are in an active Discord voice channel or call (via `VOICE_CHANNEL_SELECT` RPC). |
 | `requireDiscordMicActive` | `true` | Only mute when Discord itself has an active microphone stream (i.e. you're in a voice channel/call). |
 | `releaseDelayMs` | `250` | Debounce delay (ms) after mic capture stops before unmuting Discord. |
 | `discordBundlePrefixes` | `["com.hnc.Discord"]` | Bundle ID prefixes identifying Discord (covers both Electron `com.hnc.Discord.helper.Renderer` and native Phoenix `com.hnc.Discord`). |

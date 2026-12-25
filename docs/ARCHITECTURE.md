@@ -22,7 +22,7 @@
                                 ▼
 ┌────────────────────────────────────────────────────────────────┐
 │                Discord Desktop ($TMPDIR/discord-ipc-0)         │
-│  • SUBSCRIBE: VOICE_SETTINGS_UPDATE (live mute state in RAM)   │
+│  • SUBSCRIBE: VOICE_SETTINGS_UPDATE + VOICE_CHANNEL_SELECT     │
 │  • SET_VOICE_SETTINGS: { "mute": true | false }                │
 └────────────────────────────────────────────────────────────────┘
 ```
