@@ -9,8 +9,9 @@ LOG_FILE := $(HOME)/Library/Logs/discord-auto-mute.log
 .PHONY: build install auth uninstall status watch test-mute logs clean
 
 build:
-	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS"
+	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
 	@cp Resources/Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
+	@cp config/eval-config.ts "$(APP_BUNDLE)/Contents/Resources/eval-config.ts"
 	swiftc -O -swift-version 5 \
 		-framework AppKit \
 		-framework CoreAudio \

@@ -2,7 +2,7 @@
 
 Automatically mute Discord on macOS whenever a dictation or transcription app starts using your microphone, and unmute as soon as you finish — with **2–10 ms local latency**, **zero Accessibility permissions**, **zero virtual audio drivers**, and **full support across macOS Spaces, Fullscreen apps, and minimized windows**.
 
-Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, **Antigravity**, **Apple Dictation**, or any macOS app you add to `config.json`.
+Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, **Antigravity**, **Apple Dictation**, or any macOS app you add to `config.ts`.
 
 ## Why it works so reliably
 
@@ -25,12 +25,13 @@ Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, 
 - **Red slashed speaker:** Deafened
 - **Dimmed icon:** Discord RPC disconnected
 
-Set `"showMenuBarIcon": false` in `~/.config/discord-auto-mute/config.json` to run completely hidden.
+Set `showMenuBarIcon: false` in `~/.config/discord-auto-mute/config.ts` to run completely hidden.
 
 ## Requirements
 
 - **macOS 14.2 (Sonoma) or later** (uses CoreAudio process objects `kAudioHardwarePropertyProcessObjectList` / `kAudioProcessPropertyIsRunningInput`)
 - **Xcode Command Line Tools** (`xcode-select --install`)
+- **Bun** (`curl -fsSL https://bun.sh/install | bash`) — evaluates `~/.config/discord-auto-mute/config.ts` on startup and hot-reload
 - **Python 3** (used only once for the OAuth2 authorization helper)
 - **Discord Desktop** for macOS
 
@@ -70,16 +71,19 @@ make logs       # Stream ~/Library/Logs/discord-auto-mute.log
 
 ## Configuration
 
-Edit `~/.config/discord-auto-mute/config.json` — changes **hot-reload automatically** without restarting the daemon:
+Edit `~/.config/discord-auto-mute/config.ts` — changes **hot-reload automatically** via `bun` without restarting the daemon:
 
-```json
-{
-  "requireDiscordMicActive": true,
-  "releaseDelayMs": 250,
-  "discordBundlePrefixes": [
-    "com.hnc.Discord"
+```ts
+import { defineConfig } from "./define-config";
+
+export default defineConfig({
+  showMenuBarIcon: true,
+  requireDiscordMicActive: true,
+  releaseDelayMs: 250,
+  discordBundlePrefixes: [
+    "com.hnc.Discord",
   ],
-  "triggerBundlePrefixes": [
+  triggerBundlePrefixes: [
     "com.electron.wispr-flow",
     "com.openai.",
     "com.anthropic.claudefordesktop",
@@ -87,10 +91,10 @@ Edit `~/.config/discord-auto-mute/config.json` — changes **hot-reload automati
     "com.google.antigravity",
     "com.apple.SpeechRecognitionCore",
     "com.apple.DictationIM",
-    "com.apple.assistantd"
+    "com.apple.assistantd",
   ],
-  "triggerProcessNames": []
-}
+  triggerProcessNames: [],
+});
 ```
 
 ### Adding another app
@@ -102,7 +106,7 @@ make watch
 # [2026-12-24T19:00:00Z] MIC ACTIVE: com.hnc.Discord.helper.Renderer(pid=34271), com.example.dictation.helper(pid=51200)
 ```
 
-Add the bundle ID prefix (e.g. `"com.example.dictation"`) to `triggerBundlePrefixes` in `~/.config/discord-auto-mute/config.json`.
+Add the bundle ID prefix (e.g. `"com.example.dictation"`) to `triggerBundlePrefixes` in `~/.config/discord-auto-mute/config.ts`.
 
 ### Config options
 

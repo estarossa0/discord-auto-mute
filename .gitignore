@@ -6,3 +6,4 @@ build/
 rpc-credentials.json
 rpc-tokens.json
 config.json
+config.ts
