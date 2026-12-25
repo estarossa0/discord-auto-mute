@@ -12,6 +12,21 @@ Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, 
 - **Zero OS privilege friction:** No Accessibility permission, no Input Monitoring, no virtual HID driver, no virtual audio device, and no root daemon.
 - **Native & lightweight:** Single compiled Swift LaunchAgent with a live macOS menu bar status icon (unmuted / muted / auto-muted / deafened / disconnected + quick toggles), CoreAudio push notifications (macOS 14.2+), hot-reloading config, and built-in 512 KB log rotation.
 
+## Menu Bar
+
+<p align="left">
+  <img src="docs/assets/menubar-popup.png" alt="DiscordAutoMute macOS menu bar popup" width="210" />
+</p>
+
+- **Green mic:** Unmuted in an active Discord voice call
+- **Monochrome mic:** Unmuted (idle / not in voice)
+- **Orange slashed mic:** Auto-muted while dictating
+- **Red slashed mic:** Manually muted
+- **Red slashed speaker:** Deafened
+- **Dimmed icon:** Discord RPC disconnected
+
+Set `"showMenuBarIcon": false` in `~/.config/discord-auto-mute/config.json` to run completely hidden.
+
 ## Requirements
 
 - **macOS 14.2 (Sonoma) or later** (uses CoreAudio process objects `kAudioHardwarePropertyProcessObjectList` / `kAudioProcessPropertyIsRunningInput`)
