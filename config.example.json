@@ -1,4 +1,5 @@
 {
+  "showMenuBarIcon": true,
   "requireDiscordMicActive": true,
   "releaseDelayMs": 250,
   "discordBundlePrefixes": [

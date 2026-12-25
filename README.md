@@ -10,7 +10,7 @@ Works out of the box with **Wispr Flow**, **ChatGPT**, **Claude**, **T3 Code**, 
 - **Never unmutes a manually muted call:** Subscribes to Discord's `VOICE_SETTINGS_UPDATE` event in memory. If you were already muted before dictating, it leaves you muted when you stop.
 - **Works everywhere on macOS:** Because it never touches UI windows or keyboard hooks, it works identically across Spaces/Desktops, native Fullscreen apps, hidden/minimized Discord, or closed-to-tray Discord.
 - **Zero OS privilege friction:** No Accessibility permission, no Input Monitoring, no virtual HID driver, no virtual audio device, and no root daemon.
-- **Native & lightweight:** Single compiled Swift LaunchAgent using CoreAudio's `kAudioProcessPropertyIsRunningInput` push notifications (macOS 14.2+), hot-reloading config, and built-in 512 KB log rotation.
+- **Native & lightweight:** Single compiled Swift LaunchAgent with a live macOS menu bar status icon (unmuted / muted / auto-muted / deafened / disconnected + quick toggles), CoreAudio push notifications (macOS 14.2+), hot-reloading config, and built-in 512 KB log rotation.
 
 ## Requirements
 
@@ -93,6 +93,7 @@ Add the bundle ID prefix (e.g. `"com.example.dictation"`) to `triggerBundlePrefi
 
 | Field | Default | Description |
 |---|---|---|
+| `showMenuBarIcon` | `true` | Show live Discord mute/deafen icon and quick-toggle menu in the macOS menu bar. |
 | `requireDiscordMicActive` | `true` | Only mute when Discord itself has an active microphone stream (i.e. you're in a voice channel/call). |
 | `releaseDelayMs` | `250` | Debounce delay (ms) after mic capture stops before unmuting Discord. |
 | `discordBundlePrefixes` | `["com.hnc.Discord"]` | Bundle ID prefixes identifying Discord (covers both Electron `com.hnc.Discord.helper.Renderer` and native Phoenix `com.hnc.Discord`). |

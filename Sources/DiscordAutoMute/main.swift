@@ -6,13 +6,17 @@ import Foundation
 // MARK: - Config & Credentials
 
 struct Config: Codable {
+    var showMenuBarIcon: Bool?
     var requireDiscordMicActive: Bool
     var releaseDelayMs: Int
     var discordBundlePrefixes: [String]
     var triggerBundlePrefixes: [String]
     var triggerProcessNames: [String]?
 
+    var menuBarEnabled: Bool { showMenuBarIcon ?? true }
+
     static let defaultConfig = Config(
+        showMenuBarIcon: true,
         requireDiscordMicActive: true,
         releaseDelayMs: 250,
         discordBundlePrefixes: ["com.hnc.Discord"],
@@ -208,6 +212,7 @@ final class DiscordRPCClient {
     private(set) var liveDeaf: Bool?
     private var pendingCallbacks: [String: ([String: Any]) -> Void] = [:]
 
+    var onConnect: ((_ mute: Bool?, _ deaf: Bool?) -> Void)?
     var onVoiceSettingsUpdate: ((_ mute: Bool, _ deaf: Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
@@ -367,7 +372,7 @@ final class DiscordRPCClient {
                 }
             }
         }
-        if !sendFrame(op: 1, json: payload), let completion {
+        if !sendFrame(op: 1, json: payload), completion != nil {
             ioLock.lock()
             let cb = pendingCallbacks.removeValue(forKey: nonce)
             ioLock.unlock()
@@ -399,9 +404,31 @@ final class DiscordRPCClient {
             let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             let isErr = (msg["evt"] as? String) == "ERROR"
             if !isErr, let data = msg["data"] as? [String: Any], let m = data["mute"] as? Bool {
+                let d = data["deaf"] as? Bool
                 self?.stateQueue.async {
                     self?.liveMute = m
+                    if let d { self?.liveDeaf = d }
                     completion?(m == mute, ms)
+                }
+            } else {
+                self?.stateQueue.async {
+                    completion?(false, ms)
+                }
+            }
+        }
+    }
+
+    func setDeaf(_ deaf: Bool, completion: ((Bool, Double) -> Void)? = nil) {
+        let start = CFAbsoluteTimeGetCurrent()
+        sendCommand("SET_VOICE_SETTINGS", args: ["deaf": deaf], timeoutSeconds: 2.0) { [weak self] msg in
+            let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            let isErr = (msg["evt"] as? String) == "ERROR"
+            if !isErr, let data = msg["data"] as? [String: Any], let d = data["deaf"] as? Bool {
+                let m = data["mute"] as? Bool
+                self?.stateQueue.async {
+                    self?.liveDeaf = d
+                    if let m { self?.liveMute = m }
+                    completion?(d == deaf, ms)
                 }
             } else {
                 self?.stateQueue.async {
@@ -519,6 +546,7 @@ final class DiscordRPCClient {
                     self.liveMute = mute
                     self.liveDeaf = deaf
                     logger.log("Discord RPC connected (\(sockName)); mute=\(mute.map(String.init) ?? "nil") deaf=\(deaf.map(String.init) ?? "nil")")
+                    self.onConnect?(mute, deaf)
                 }
                 self.sendCommand("SUBSCRIBE", evt: "VOICE_SETTINGS_UPDATE", timeoutSeconds: 3.0)
             }
@@ -656,12 +684,171 @@ func readIsRunningInput(_ obj: AudioObjectID) -> Bool? {
     return (err == noErr) ? (runIn != 0) : nil
 }
 
+// MARK: - macOS Menu Bar Status Item
+
+struct MenuBarSnapshot: Equatable {
+    var visible: Bool
+    var connected: Bool
+    var inVoice: Bool
+    var muted: Bool
+    var deafened: Bool
+    var autoMuted: Bool
+    var paused: Bool
+}
+
+final class MenuBarController: NSObject {
+    private var statusItem: NSStatusItem?
+    private var lastSnapshot: MenuBarSnapshot?
+    private let logFilePath: String
+
+    private let statusMenuItem = NSMenuItem(title: "Discord: Connecting…", action: nil, keyEquivalent: "")
+    private let muteMenuItem = NSMenuItem(title: "Mute Discord", action: #selector(onToggleMute), keyEquivalent: "")
+    private let deafMenuItem = NSMenuItem(title: "Deafen Discord", action: #selector(onToggleDeaf), keyEquivalent: "")
+    private let pauseMenuItem = NSMenuItem(title: "Pause Auto-Mute", action: #selector(onTogglePause), keyEquivalent: "")
+    private let openConfigItem = NSMenuItem(title: "Open Config…", action: #selector(onOpenConfig), keyEquivalent: "")
+    private let openLogsItem = NSMenuItem(title: "Open Logs…", action: #selector(onOpenLogs), keyEquivalent: "")
+    private let reconnectItem = NSMenuItem(title: "Reconnect Discord RPC", action: #selector(onReconnect), keyEquivalent: "")
+    private let restartItem = NSMenuItem(title: "Restart Daemon", action: #selector(onRestart), keyEquivalent: "")
+
+    var toggleMuteHandler: (() -> Void)?
+    var toggleDeafHandler: (() -> Void)?
+    var togglePauseHandler: (() -> Void)?
+    var reconnectHandler: (() -> Void)?
+    var restartHandler: (() -> Void)?
+
+    init(logFilePath: String) {
+        self.logFilePath = logFilePath
+        super.init()
+        statusMenuItem.isEnabled = false
+        for item in [muteMenuItem, deafMenuItem, pauseMenuItem, openConfigItem, openLogsItem, reconnectItem, restartItem] {
+            item.target = self
+        }
+    }
+
+    private func buildMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(statusMenuItem)
+        menu.addItem(.separator())
+        menu.addItem(muteMenuItem)
+        menu.addItem(deafMenuItem)
+        menu.addItem(pauseMenuItem)
+        menu.addItem(.separator())
+        menu.addItem(openConfigItem)
+        menu.addItem(openLogsItem)
+        menu.addItem(reconnectItem)
+        menu.addItem(.separator())
+        menu.addItem(restartItem)
+        return menu
+    }
+
+    private func makeSymbolImage(_ name: String, color: NSColor?) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: "Discord Voice Status") else {
+            return nil
+        }
+        if let color {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+            let img = base.withSymbolConfiguration(cfg) ?? base
+            img.isTemplate = false
+            return img
+        } else {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+            let img = base.withSymbolConfiguration(cfg) ?? base
+            img.isTemplate = true
+            return img
+        }
+    }
+
+    func update(_ snap: MenuBarSnapshot) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.update(snap)
+            }
+            return
+        }
+        if snap == lastSnapshot { return }
+        lastSnapshot = snap
+
+        if !snap.visible {
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                statusItem = nil
+            }
+            return
+        }
+
+        if statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            item.menu = buildMenu()
+            statusItem = item
+        }
+
+        let symbolName: String
+        let tintColor: NSColor?
+        let label: String
+
+        if !snap.connected {
+            symbolName = "mic.badge.xmark"
+            tintColor = nil
+            label = "Discord: Disconnected"
+        } else if snap.deafened {
+            symbolName = "speaker.slash.fill"
+            tintColor = .systemRed
+            label = "Discord: Deafened"
+        } else if snap.autoMuted && snap.muted {
+            symbolName = "mic.slash.fill"
+            tintColor = .systemOrange
+            label = "Discord: Auto-Muted (Dictating)"
+        } else if snap.muted {
+            symbolName = "mic.slash.fill"
+            tintColor = .systemRed
+            label = "Discord: Muted"
+        } else if snap.inVoice {
+            symbolName = "mic.fill"
+            tintColor = .systemGreen
+            label = "Discord: Unmuted (In Voice)"
+        } else {
+            symbolName = "mic.fill"
+            tintColor = nil
+            label = "Discord: Unmuted (Idle)"
+        }
+
+        if let btn = statusItem?.button {
+            btn.image = makeSymbolImage(symbolName, color: tintColor)
+            btn.toolTip = snap.paused ? "\(label) · Auto-Mute Paused" : label
+        }
+
+        statusMenuItem.title = snap.paused ? "\(label) · Paused" : label
+        muteMenuItem.isEnabled = snap.connected
+        muteMenuItem.title = snap.muted ? "Unmute Discord" : "Mute Discord"
+        deafMenuItem.isEnabled = snap.connected
+        deafMenuItem.title = snap.deafened ? "Undeafen Discord" : "Deafen Discord"
+        pauseMenuItem.title = snap.paused ? "Resume Auto-Mute" : "Pause Auto-Mute"
+    }
+
+    @objc private func onToggleMute() { toggleMuteHandler?() }
+    @objc private func onToggleDeaf() { toggleDeafHandler?() }
+    @objc private func onTogglePause() { togglePauseHandler?() }
+    @objc private func onReconnect() { reconnectHandler?() }
+    @objc private func onRestart() { restartHandler?() }
+
+    @objc private func onOpenConfig() {
+        NSWorkspace.shared.open(configURL)
+    }
+
+    @objc private func onOpenLogs() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: logFilePath))
+    }
+}
+
 // MARK: - Daemon Controller
 
 final class AutoMuteController {
     private let queue = DispatchQueue(label: "local.discord.automute.queue")
     private let watchOnly: Bool
     private let rpc: DiscordRPCClient
+    private let menuBar: MenuBarController?
     private var config: Config
     private var lastConfigMtime: Date?
     private var listeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
@@ -670,6 +857,8 @@ final class AutoMuteController {
     private var wakeObserver: NSObjectProtocol?
 
     private var ownedMute = false
+    private var paused = false
+    private var lastDiscordActive = false
     private var rpcInFlight = false
     private var pendingRelease: DispatchWorkItem?
     private var activeCallTimer: DispatchSourceTimer?
@@ -677,11 +866,92 @@ final class AutoMuteController {
     private var lastWallClock = Date()
     private var lastActiveSummary = ""
 
-    init(watchOnly: Bool) {
+    init(watchOnly: Bool, menuBar: MenuBarController? = nil) {
         self.watchOnly = watchOnly
+        self.menuBar = menuBar
         self.rpc = DiscordRPCClient(stateQueue: queue)
         self.config = loadConfig()
         self.lastConfigMtime = Self.configMtime()
+
+        menuBar?.toggleMuteHandler = { [weak self] in
+            self?.queue.async { self?.manualToggleMute() }
+        }
+        menuBar?.toggleDeafHandler = { [weak self] in
+            self?.queue.async { self?.manualToggleDeaf() }
+        }
+        menuBar?.togglePauseHandler = { [weak self] in
+            self?.queue.async { self?.togglePaused() }
+        }
+        menuBar?.reconnectHandler = { [weak self] in
+            self?.queue.async {
+                logger.log("Manual RPC reconnect requested from menu bar")
+                self?.rpc.forceReconnect()
+            }
+        }
+        menuBar?.restartHandler = { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async {
+                logger.log("Restart requested from menu bar")
+                self?.shutdown()
+                exit(0)
+            }
+        }
+    }
+
+    private func publishMenuBarState() {
+        guard let menuBar else { return }
+        let snap = MenuBarSnapshot(
+            visible: config.menuBarEnabled,
+            connected: rpc.isAuthenticated,
+            inVoice: lastDiscordActive,
+            muted: (rpc.liveMute ?? false) || (rpc.liveDeaf ?? false),
+            deafened: rpc.liveDeaf ?? false,
+            autoMuted: ownedMute,
+            paused: paused
+        )
+        menuBar.update(snap)
+    }
+
+    private func manualToggleMute() {
+        guard rpc.isAuthenticated else { return }
+        let target = !(rpc.liveMute ?? false)
+        ownedMute = false
+        pendingRelease?.cancel()
+        pendingRelease = nil
+        rpc.setMute(target) { [weak self] ok, ms in
+            if ok {
+                logger.log(String(format: "Manual %@ from menu bar (%.1f ms)", target ? "MUTE" : "UNMUTE", ms))
+            }
+            self?.publishMenuBarState()
+        }
+    }
+
+    private func manualToggleDeaf() {
+        guard rpc.isAuthenticated else { return }
+        let target = !(rpc.liveDeaf ?? false)
+        ownedMute = false
+        pendingRelease?.cancel()
+        pendingRelease = nil
+        rpc.setDeaf(target) { [weak self] ok, ms in
+            if ok {
+                logger.log(String(format: "Manual %@ from menu bar (%.1f ms)", target ? "DEAFEN" : "UNDEAFEN", ms))
+            }
+            self?.publishMenuBarState()
+        }
+    }
+
+    private func togglePaused() {
+        paused.toggle()
+        logger.log(paused ? "Auto-mute PAUSED from menu bar" : "Auto-mute RESUMED from menu bar")
+        if paused && ownedMute && rpc.isAuthenticated && rpc.liveMute == true {
+            ownedMute = false
+            pendingRelease?.cancel()
+            pendingRelease = nil
+            rpc.setMute(false) { [weak self] _, _ in
+                self?.publishMenuBarState()
+            }
+        } else {
+            publishMenuBarState()
+        }
     }
 
     private static func configMtime() -> Date? {
@@ -694,11 +964,15 @@ final class AutoMuteController {
             lastConfigMtime = mtime
             config = loadConfig(previous: config)
             logger.log("Reloaded config (mode=rpc, triggers=\(config.triggerBundlePrefixes.count))")
+            publishMenuBarState()
         }
     }
 
     func start() {
         if !watchOnly {
+            rpc.onConnect = { [weak self] _, _ in
+                self?.publishMenuBarState()
+            }
             rpc.onVoiceSettingsUpdate = { [weak self] mute, _ in
                 guard let self else { return }
                 if self.ownedMute && !self.rpcInFlight && !mute {
@@ -707,6 +981,7 @@ final class AutoMuteController {
                     self.pendingRelease = nil
                     logger.log("User manually unmuted Discord; cleared mute ownership")
                 }
+                self.publishMenuBarState()
             }
             rpc.onDisconnect = { [weak self] in
                 guard let self else { return }
@@ -714,7 +989,9 @@ final class AutoMuteController {
                 self.rpcInFlight = false
                 self.pendingRelease?.cancel()
                 self.pendingRelease = nil
+                self.publishMenuBarState()
             }
+            publishMenuBarState()
             rpc.start()
             logger.log("Started DiscordAutoMute (mode=Local RPC, zero Accessibility needed)")
         } else {
@@ -923,12 +1200,18 @@ final class AutoMuteController {
         }
 
         let triggerActive = !activeTriggers.isEmpty
+        if discordActive != lastDiscordActive {
+            lastDiscordActive = discordActive
+            publishMenuBarState()
+        }
         setActiveCallTimer(enabled: discordActive || ownedMute)
 
         if !reliable {
             logger.warnRateLimited(key: "ca-unreliable", "CoreAudio input property read failed; holding state")
             return
         }
+
+        if paused { return }
 
         let shouldHoldMute = triggerActive && (ownedMute || !config.requireDiscordMicActive || discordActive)
 
@@ -964,6 +1247,7 @@ final class AutoMuteController {
                     if ok {
                         self.ownedMute = true
                         logger.log(String(format: "MUTE ON (RPC, %.1f ms) <- %@", ms, names))
+                        self.publishMenuBarState()
                         self.evaluateState()
                     } else {
                         logger.warnRateLimited(key: "rpc-mute-fail", "Discord RPC SET_VOICE_SETTINGS(mute: true) failed")
@@ -1003,6 +1287,7 @@ final class AutoMuteController {
                         if ok {
                             self.ownedMute = false
                             logger.log(String(format: "MUTE OFF (RPC, %.1f ms)", ms))
+                            self.publishMenuBarState()
                         } else {
                             logger.warnRateLimited(key: "rpc-unmute-fail", "Discord RPC SET_VOICE_SETTINGS(mute: false) failed; retrying")
                         }
@@ -1106,8 +1391,17 @@ if args.contains("--status") || args.contains("--test-mute") {
     exit(0)
 }
 
+let logPathArg: String = {
+    if let idx = args.firstIndex(of: "--log-file"), idx + 1 < args.count {
+        return args[idx + 1]
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/discord-auto-mute.log").path
+}()
+
 let watchOnly = args.contains("--watch")
-let controller = AutoMuteController(watchOnly: watchOnly)
+let menuBar = watchOnly ? nil : MenuBarController(logFilePath: logPathArg)
+let controller = AutoMuteController(watchOnly: watchOnly, menuBar: menuBar)
 
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
@@ -1130,9 +1424,9 @@ if watchOnly {
     controller.start()
     RunLoop.main.run()
 } else {
-    // Use NSApplication event loop (LSUIElement=true, no Dock icon) so NSWorkspace.didWakeNotification fires reliably.
+    // .accessory keeps zero Dock icon (with LSUIElement=true) while enabling NSStatusItem in the menu bar and didWakeNotification.
     let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
+    app.setActivationPolicy(.accessory)
     controller.start()
     app.run()
 }
