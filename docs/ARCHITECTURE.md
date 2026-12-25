@@ -13,7 +13,7 @@
 ┌────────────────────────────────────────────────────────────────┐
 │                  AutoMuteController (serial queue)             │
 │  • Matches Discord (com.hnc.Discord*) & trigger prefixes       │
-│  • Hot-reloads ~/.config/discord-auto-mute/config.ts (via bun) │
+│  • Hot-reloads ~/.config/discord-auto-mute/config.json         │
 │  • Enforces mute ownership (never unmutes manual mutes)        │
 │  • 250 ms release debounce + fresh CoreAudio re-check          │
 │  • Resyncs listeners on NSWorkspace.didWakeNotification        │

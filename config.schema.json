@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/estarossa0/discord-auto-mute/master/config.schema.json",
+  "title": "DiscordAutoMute Configuration",
+  "description": "Configuration for DiscordAutoMute (~/.config/discord-auto-mute/config.json). Changes hot-reload automatically.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Path or URL to the JSON Schema for editor autocomplete and validation."
+    },
+    "showMenuBarIcon": {
+      "type": "boolean",
+      "default": true,
+      "description": "Show live Discord mute/deafen icon and quick-toggle menu in the macOS menu bar."
+    },
+    "requireDiscordMicActive": {
+      "type": "boolean",
+      "default": true,
+      "description": "Only auto-mute when Discord itself has an active microphone stream (i.e. you are in a voice channel or call)."
+    },
+    "releaseDelayMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "default": 250,
+      "description": "Debounce delay in milliseconds after mic capture stops before unmuting Discord."
+    },
+    "discordBundlePrefixes": {
+      "type": "array",
+      "description": "Bundle ID prefixes identifying Discord processes (covers Electron helpers and native Phoenix).",
+      "default": ["com.hnc.Discord"],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "triggerBundlePrefixes": {
+      "type": "array",
+      "description": "Bundle ID prefixes of dictation/transcription apps that should mute Discord while recording. Run 'make watch' to discover bundle IDs.",
+      "default": [
+        "com.electron.wispr-flow",
+        "com.openai.",
+        "com.anthropic.claudefordesktop",
+        "com.t3tools.t3code",
+        "com.google.antigravity",
+        "com.apple.SpeechRecognitionCore",
+        "com.apple.DictationIM",
+        "com.apple.assistantd"
+      ],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "triggerProcessNames": {
+      "type": "array",
+      "description": "Optional case-insensitive process name substrings for trigger binaries that do not have a macOS bundle identifier.",
+      "default": [],
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "requireDiscordMicActive",
+    "releaseDelayMs",
+    "discordBundlePrefixes",
+    "triggerBundlePrefixes"
+  ]
+}

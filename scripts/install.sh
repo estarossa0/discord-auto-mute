@@ -6,8 +6,8 @@ APP_SRC="$REPO_ROOT/build/DiscordAutoMute.app"
 INSTALL_DIR="$HOME/tools/discord-auto-mute"
 INSTALL_APP="$INSTALL_DIR/DiscordAutoMute.app"
 CONFIG_DIR="$HOME/.config/discord-auto-mute"
-CONFIG_FILE="$CONFIG_DIR/config.ts"
-DEFINE_CONFIG_FILE="$CONFIG_DIR/define-config.ts"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+SCHEMA_FILE="$CONFIG_DIR/config.schema.json"
 LOG_DIR="$HOME/Library/Logs"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_LABEL="local.discord.automute"
@@ -21,10 +21,10 @@ fi
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$LOG_DIR" "$PLIST_DIR"
 rm -rf "$INSTALL_APP"
 cp -R "$APP_SRC" "$INSTALL_APP"
-cp "$REPO_ROOT/config/define-config.ts" "$DEFINE_CONFIG_FILE"
+cp "$REPO_ROOT/config.schema.json" "$SCHEMA_FILE"
 
 if [ ! -f "$CONFIG_FILE" ]; then
-  cp "$REPO_ROOT/config.example.ts" "$CONFIG_FILE"
+  cp "$REPO_ROOT/config.example.json" "$CONFIG_FILE"
   echo "Installed default config at $CONFIG_FILE"
 else
   echo "Preserved existing config at $CONFIG_FILE"

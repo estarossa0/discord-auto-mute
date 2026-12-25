@@ -49,8 +49,7 @@ struct RPCTokens: Codable {
 
 let configDir = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".config/discord-auto-mute")
-let configURL = configDir.appendingPathComponent("config.ts")
-let legacyConfigURL = configDir.appendingPathComponent("config.json")
+let configURL = configDir.appendingPathComponent("config.json")
 let credsURL = configDir.appendingPathComponent("rpc-credentials.json")
 let tokensURL = configDir.appendingPathComponent("rpc-tokens.json")
 
@@ -115,83 +114,15 @@ final class Logger {
 
 var logger = Logger(logFilePath: nil)
 
-func findBunExecutable() -> String? {
-    let fm = FileManager.default
-    var candidates: [String] = []
-    if let envBun = ProcessInfo.processInfo.environment["BUN_BIN"], !envBun.isEmpty {
-        candidates.append(envBun)
-    }
-    candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent(".bun/bin/bun").path)
-    candidates.append("/opt/homebrew/bin/bun")
-    candidates.append("/usr/local/bin/bun")
-    for path in candidates where fm.isExecutableFile(atPath: path) {
-        return path
-    }
-    return nil
-}
-
-func evalTypeScriptConfig(at url: URL) throws -> Data {
-    guard let evalScriptURL = Bundle.main.resourceURL?.appendingPathComponent("eval-config.ts"),
-          FileManager.default.fileExists(atPath: evalScriptURL.path)
-    else {
-        throw NSError(domain: "DiscordAutoMute", code: 1, userInfo: [NSLocalizedDescriptionKey: "eval-config.ts missing from app bundle"])
-    }
-
-    let proc = Process()
-    if let bunPath = findBunExecutable() {
-        proc.executableURL = URL(fileURLWithPath: bunPath)
-        proc.arguments = [evalScriptURL.path, url.path]
-    } else {
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["bun", evalScriptURL.path, url.path]
-    }
-
-    let outPipe = Pipe()
-    let errPipe = Pipe()
-    proc.standardOutput = outPipe
-    proc.standardError = errPipe
-
-    try proc.run()
-    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
-
-    guard proc.terminationStatus == 0 else {
-        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
-        throw NSError(domain: "DiscordAutoMute", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "bun eval failed: \(errText)"])
-    }
-    return outData
-}
-
-func activeConfigURL() -> URL {
-    if FileManager.default.fileExists(atPath: configURL.path) {
-        return configURL
-    }
-    if FileManager.default.fileExists(atPath: legacyConfigURL.path) {
-        return legacyConfigURL
-    }
-    return configURL
-}
-
 func loadConfig(previous: Config? = nil) -> Config {
-    let url = activeConfigURL()
-    guard FileManager.default.fileExists(atPath: url.path) else {
-        return previous ?? Config.defaultConfig
-    }
     do {
-        let data: Data
-        if url.pathExtension == "ts" {
-            data = try evalTypeScriptConfig(at: url)
-        } else {
-            data = try Data(contentsOf: url)
-        }
+        let data = try Data(contentsOf: configURL)
         return try JSONDecoder().decode(Config.self, from: data)
     } catch {
         if let prev = previous {
-            logger.warnRateLimited(key: "config-reload", "malformed config at \(url.lastPathComponent) (\(error.localizedDescription)); keeping previous")
+            logger.warnRateLimited(key: "config-reload", "malformed config (\(error)); keeping previous")
             return prev
         }
-        logger.warnRateLimited(key: "config-init", "failed to load \(url.lastPathComponent) (\(error.localizedDescription)); using defaults")
         return Config.defaultConfig
     }
 }
@@ -903,7 +834,7 @@ final class MenuBarController: NSObject {
     @objc private func onRestart() { restartHandler?() }
 
     @objc private func onOpenConfig() {
-        NSWorkspace.shared.open(activeConfigURL())
+        NSWorkspace.shared.open(configURL)
     }
 
     @objc private func onOpenLogs() {
@@ -1024,8 +955,7 @@ final class AutoMuteController {
     }
 
     private static func configMtime() -> Date? {
-        let url = activeConfigURL()
-        return (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        (try? FileManager.default.attributesOfItem(atPath: configURL.path)[.modificationDate]) as? Date
     }
 
     private func reloadConfigIfChanged() {
@@ -1383,7 +1313,7 @@ if args.contains("--help") || args.contains("-h") {
     DiscordAutoMute - auto-mute Discord via Local RPC while transcription apps use the mic.
 
     USAGE:
-      DiscordAutoMute [--log-file <path>]  Run daemon (reads ~/.config/discord-auto-mute/config.ts)
+      DiscordAutoMute [--log-file <path>]  Run daemon (reads ~/.config/discord-auto-mute/config.json)
       DiscordAutoMute --watch              Log live CoreAudio mic-active apps without acting
       DiscordAutoMute --status             Check Discord RPC connection, mute state, and active mics
       DiscordAutoMute --test-mute [secs]   Safe RPC mute + restore test (refuses if already muted)
